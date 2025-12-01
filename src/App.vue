@@ -1,11 +1,11 @@
 <script setup>
-import { ref, computed } from 'vue'
+import { ref, nextTick, watch, onMounted } from 'vue'
 import MarkdownIt from 'markdown-it'
 import hljs from 'highlight.js'
 import 'highlight.js/styles/github-dark.css'
 import './App.css'
 
-// --- Markdown 配置保持不变 ---
+// --- Markdown 配置 (保持不变) ---
 const md = new MarkdownIt({
     html: true,
     linkify: true,
@@ -23,104 +23,170 @@ const md = new MarkdownIt({
 })
 
 // --- 状态变量 ---
-const aiResponse = ref('')
+const chatList = ref(JSON.parse(localStorage.getItem('deepseek-history') || '[]'))
+const inputMessage = ref('')
 const isTyping = ref(false)
-const inputMessage = ref('') // 用户输入的问题
+const chatContainer = ref(null)
 
-// 读取环境变量里的 Key
-const API_KEY = import.meta.env.VITE_DEEPSEEK_KEY
+// 🌟 新增：设置相关的状态
+const showSettings = ref(false) // 控制弹窗显示
+const userApiKey = ref(localStorage.getItem('deepseek-api-key') || '') // 读取存的 Key
 
-// --- 🚀 核心：发送真实请求 ---
+// 监听 Key 变化，自动保存到 LocalStorage
+watch(userApiKey, (newVal) => {
+    localStorage.setItem('deepseek-api-key', newVal)
+})
+
+// 监听聊天记录变化 (保持不变)
+watch(chatList, (newVal) => {
+    localStorage.setItem('deepseek-history', JSON.stringify(newVal))
+}, { deep: true })
+
+// 辅助函数 (保持不变)
+const renderMarkdown = (text) => md.render(text)
+const scrollToBottom = async () => {
+    await nextTick()
+    if (chatContainer.value) {
+        chatContainer.value.scrollTop = chatContainer.value.scrollHeight
+    }
+}
+
+// 清空对话 (保持不变)
+const clearChat = () => {
+    if (confirm('确定要清空所有聊天记录吗？')) {
+        chatList.value = []
+        localStorage.removeItem('deepseek-history')
+    }
+}
+
+// 🌟 核心修改：发送请求逻辑
 const sendRequest = async () => {
     if (isTyping.value || !inputMessage.value.trim()) return
 
+    // 1. 检查有没有 Key
+    if (!userApiKey.value.trim()) {
+        alert('请先点击右上角设置图标，输入你的 DeepSeek API Key！')
+        showSettings.value = true // 自动打开设置窗口
+        return
+    }
+
+    const userMsg = inputMessage.value
+    chatList.value.push({ role: 'user', content: userMsg })
+    inputMessage.value = ''
     isTyping.value = true
-    aiResponse.value = '' // 清空上一轮回答
+    scrollToBottom()
+
+    const aiMessage = { role: 'assistant', content: '' }
+    chatList.value.push(aiMessage)
 
     try {
-        // 1. 发起 Fetch 请求
+        const messagesToSend = chatList.value.map(msg => ({
+            role: msg.role,
+            content: msg.content
+        }))
+
         const response = await fetch('https://api.deepseek.com/chat/completions', {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
-                'Authorization': `Bearer ${API_KEY}`
+                // 🔥 这里改成使用用户输入的 Key
+                'Authorization': `Bearer ${userApiKey.value}`
             },
             body: JSON.stringify({
-                model: 'deepseek-chat', // 或者是 'deepseek-coder'
-                messages: [
-                    { role: 'user', content: inputMessage.value } // 发送用户输入的内容
-                ],
-                stream: true // 🔥 重点：开启流式传输
+                model: 'deepseek-chat',
+                messages: messagesToSend,
+                stream: true
             })
         })
 
         if (!response.ok) {
-            throw new Error(`API 请求失败: ${response.status}`)
+            // 如果是 401，说明 Key 可能是错的
+            if (response.status === 401) {
+                throw new Error('API Key 无效，请检查设置')
+            }
+            throw new Error(`API Error: ${response.status}`)
         }
 
-        // 2. 获取读取器
         const reader = response.body.getReader()
         const decoder = new TextDecoder()
 
-        // 3. 循环读取流
         while (true) {
             const { done, value } = await reader.read()
             if (done) break
-
-            // 解码二进制数据
             const chunk = decoder.decode(value, { stream: true })
-
-            // DeepSeek (和 OpenAI) 返回的数据格式是: "data: {json}\n\n"
-            // 我们需要解析这些文本
             const lines = chunk.split('\n')
-
             for (const line of lines) {
                 if (line.startsWith('data: ')) {
-                    const jsonStr = line.slice(6) // 去掉前面的 "data: "
-
-                    if (jsonStr.trim() === '[DONE]') break // 结束标志
-
+                    const jsonStr = line.slice(6)
+                    if (jsonStr.trim() === '[DONE]') break
                     try {
                         const data = JSON.parse(jsonStr)
-                        // 获取实际的文本内容
                         const content = data.choices[0].delta.content || ''
-                        aiResponse.value += content // 拼接到页面上
-                    } catch (e) {
-                        console.error('JSON解析错误:', e)
-                    }
+                        chatList.value[chatList.value.length - 1].content += content
+                        scrollToBottom()
+                    } catch (e) { }
                 }
             }
         }
-
     } catch (error) {
-        aiResponse.value = '**出错啦：** ' + error.message
+        chatList.value.push({ role: 'assistant', content: '**出错了：** ' + error.message })
     } finally {
         isTyping.value = false
     }
 }
-
-// 计算属性保持不变
-const renderedHtml = computed(() => md.render(aiResponse.value))
 </script>
 
 <template>
     <div class="container">
         <div class="header">
-            <h1>DeepSeek AI 助手</h1>
-        </div>
-
-        <div class="editor-layout">
-            <div class="input-pane">
-                <textarea v-model="inputMessage" placeholder="请输入你的问题，例如：帮我写一个 Python 贪吃蛇游戏..."
-                    :disabled="isTyping"></textarea>
-                <button @click="sendRequest" :disabled="isTyping || !inputMessage" class="run-btn">
-                    {{ isTyping ? '思考中...' : '发送提问' }}
+            <h1>DeepSeek AI 聊天室</h1>
+            <div class="header-actions">
+                <button @click="showSettings = true" class="icon-btn" title="设置 Key">
+                    ⚙️
+                </button>
+                <button @click="clearChat" class="icon-btn" title="清空记录">
+                    🗑️
                 </button>
             </div>
+        </div>
 
-            <div class="preview-pane">
-                <div class="markdown-body" v-html="renderedHtml"></div>
-                <span v-if="isTyping" class="cursor">▍</span>
+        <div v-if="showSettings" class="modal-overlay" @click.self="showSettings = false">
+            <div class="modal-content">
+                <h2>设置 API Key</h2>
+                <p class="modal-desc">
+                    为了保护隐私，Key 仅存储在你的浏览器本地，不会上传到我的服务器。
+                </p>
+                <input type="password" v-model="userApiKey" placeholder="sk-xxxxxxxxxxxxxxxx" class="api-input">
+                <div class="modal-actions">
+                    <a href="https://platform.deepseek.com/api_keys" target="_blank" class="link">获取 Key</a>
+                    <button @click="showSettings = false" class="save-btn">保存并关闭</button>
+                </div>
+            </div>
+        </div>
+
+        <div class="chat-layout">
+            <div class="messages-pane" ref="chatContainer">
+                <div v-if="chatList.length === 0" class="empty-state">
+                    👋 你好！我是 DeepSeek AI。<br>请先点击右上角 ⚙️ 设置 API Key 即可开始聊天。
+                </div>
+
+                <div v-for="(msg, index) in chatList" :key="index" class="message-row"
+                    :class="msg.role === 'user' ? 'user-row' : 'ai-row'">
+                    <div class="avatar">{{ msg.role === 'user' ? '👤' : '🤖' }}</div>
+                    <div class="bubble">
+                        <div v-if="msg.role === 'assistant'" class="markdown-body" v-html="renderMarkdown(msg.content)">
+                        </div>
+                        <div v-else class="user-text">{{ msg.content }}</div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="input-area">
+                <textarea v-model="inputMessage" placeholder="Shift + Enter 换行，Enter 发送..."
+                    @keydown.enter.exact.prevent="sendRequest" :disabled="isTyping"></textarea>
+                <button @click="sendRequest" :disabled="isTyping || !inputMessage" class="send-btn">
+                    {{ isTyping ? '...' : '发送' }}
+                </button>
             </div>
         </div>
     </div>
